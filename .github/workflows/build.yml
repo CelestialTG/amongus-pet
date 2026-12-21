@@ -1,0 +1,23 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Static regression tests
+        run: python -m unittest discover -s tests -p 'test_*.py'
+      - name: Build with .NET Framework csc
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\make-icon.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\build.ps1
+          exit $LASTEXITCODE

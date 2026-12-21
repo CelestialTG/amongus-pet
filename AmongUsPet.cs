@@ -1,10 +1,19 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+
+[assembly: AssemblyTitle("Амонгасик — Among Us desktop pet")]
+[assembly: AssemblyDescription("Красный крюмейт, бегающий по рабочему столу. Fan-made, not affiliated with InnerSloth.")]
+[assembly: AssemblyCompany("CelestialTG")]
+[assembly: AssemblyProduct("AmongUsPet")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
 
 namespace AmongUsPet
 {
@@ -13,10 +22,30 @@ namespace AmongUsPet
         [STAThread]
         public static void Main()
         {
-            Application app = new Application();
-            app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-            PetWindow w = new PetWindow();
-            app.Run(w);
+            // Single-instance: второй запуск молча выходит, чтобы не плодить петов и иконок в трее.
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, "AmongUsPet_SingleInstance", out createdNew))
+            {
+                if (!createdNew) return;
+                try
+                {
+                    Application app = new Application();
+                    app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                    app.DispatcherUnhandledException += delegate(object s, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+                    {
+                        // Не падаем с ghost-иконкой в трее: чистим трей и выходим аккуратно.
+                        try { Debug.WriteLine("Unhandled: " + e.Exception); } catch { }
+                        e.Handled = true;
+                        try { app.Shutdown(); } catch { }
+                    };
+                    PetWindow w = new PetWindow();
+                    app.Run(w);
+                }
+                finally
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
+            }
         }
     }
 
@@ -27,7 +56,7 @@ namespace AmongUsPet
 
     public class After
     {
-        public double X, H, Phase, Life, Age, Rot;
+        public double X, Y, Phase, Life, Age, Rot;
         public int Facing;
         public bool OnGround;
         public double LegA, LegB;
@@ -38,27 +67,23 @@ namespace AmongUsPet
         public double X, Y, Life, Age, Len;
     }
 
-    public class PetWindow : Window
+    public partial class PetWindow : Window
     {
         // ---------- layout (DIPs) ----------
-        const int WinW = 400, WinH = 370, OriginX = 200, OriginY = 330;
+        const int WinW = 400, WinH = 400, OriginX = 200, OriginY = 350;
 
-        // ---------- physics ----------
-        const double G = 1700.0;
+        // ---------- общее состояние ----------
         const double LandDur = 0.26;
-        const double PopDur = 0.75;
 
         Stopwatch sw = new Stopwatch();
         double lastT = 0, time = 0;
-        double floorY, leftBound, rightBound;
+        double renderOriginX = OriginX, renderOriginY = OriginY;
+        IntPtr currentMonitor = IntPtr.Zero;
 
         double x = 300;
         double vx = 300;
         int dir = 1;
         int facing = 1;
-        double pace = 370;
-
-        double h = 0, vy = 0;
         bool onGround = true;
         double airT = 0, airTotal = 0.7;
         bool flipping = false;
@@ -67,30 +92,41 @@ namespace AmongUsPet
         double phase = 0;
         double tilt = 0;
         double landT = 0;
-        double restT = 0;
-        double nextRestT = 9;
         double nextJumpT = 0.7;
-        double scaredT = 0;
-        double popT = 0;
-        bool fearPrev = false;
-        bool jumpRequested = false;
+        volatile bool jumpRequested = false;
+        volatile bool paused = false;
+        bool runtimeErrorShown = false;
 
         double legA = 0, legB = 0, bob = 0, sx = 1, sy = 1, rotNow = 0, spinNow = 0;
-        double afterT = 0, skidDustT = 0, strikeDustSide = 0;
+        double afterT = 0;
 
         Random rnd = new Random();
         List<Dust> dusts = new List<Dust>();
         List<After> afters = new List<After>();
         List<Streak> streaks = new List<Streak>();
+        // Пул объектов: переиспользуем Dust/After/Streak вместо new каждый спавн (меньше GC).
+        List<Dust> dustPool = new List<Dust>();
+        List<After> afterPool = new List<After>();
+        List<Streak> streakPool = new List<Streak>();
 
+        IntPtr hwnd = IntPtr.Zero;
+        bool exitHotkeyRegistered;
+        bool pauseHotkeyRegistered;
+        bool dpiApiChecked;
+        bool dpiApiAvailable;
+        HwndSource hwndSource;
         System.Windows.Forms.NotifyIcon tray;
+        bool trayIconOwned;
+        System.Windows.Forms.ContextMenuStrip trayMenu;
+        System.Windows.Forms.ToolStripMenuItem miPause;
+        System.Windows.Forms.ToolStripMenuItem miTopmost;
 
         // ---------- art ----------
         static readonly Geometry BodyGeo = MakeBody(-42, -128, 46, -24, 44, 22);
         static readonly Geometry BackpackGeo = MakeBody(-68, -98, -32, -46, 16, 16);
         static readonly Geometry VisorGeo = RectGeo(new Rect(-8, -114, 52, 38), 19);
         static readonly Geometry LegGeo = MakeBody(-14, -42, 14, 0, 12, 10);
-        static readonly Geometry TailGeo = MakeTri(new Point(-8, 11), new Point(8, 11), new Point(0, 26));
+        static readonly Geometry TailGeo = MakeTri(new Point(-7, 13), new Point(7, 13), new Point(0, 26));
 
         static readonly Brush BodyBrush = Grad(0xEC3F3F, 0xCC1515, 0xA10C0C);
         static readonly Brush LegBrush = Grad(0xCF1A1A, 0xB01010, 0x950B0B);
@@ -109,46 +145,202 @@ namespace AmongUsPet
         static readonly Pen BubblePen = FrozenPen(0x262626, 2.4);
         static readonly Pen LegPen = FrozenPen(0x7A0A0A, 1.2);
         static readonly Brush BubbleDark = AlphaBrush(255, 0x26, 0x26, 0x26);
-
-        readonly SolidColorBrush dynBrush = new SolidColorBrush(Colors.White);
-        readonly Pen dynPen = MakeDynPen();
+        static readonly Brush DustBrush = AlphaBrush(190, 236, 229, 220);
+        static readonly Pen StreakPen = MakeRoundPen(0xFFFFFF, 2.2);
 
         // ---------- win32 ----------
         const int GWL_EXSTYLE = -20;
-        const int WS_EX_TRANSPARENT = 0x20;
-        const int WS_EX_TOOLWINDOW = 0x80;
-        const int WS_EX_LAYERED = 0x80000;
-        const int WS_EX_NOACTIVATE = 0x8000000;
+        const uint WS_EX_TRANSPARENT = 0x20;
+        const uint WS_EX_TOOLWINDOW = 0x80;
+        const uint WS_EX_LAYERED = 0x80000;
+        const uint WS_EX_NOACTIVATE = 0x8000000;
+        const int WM_MOVE = 0x0003;
+        const int WM_DISPLAYCHANGE = 0x007E;
+        const int WM_DPICHANGED = 0x02E0;
+        const int WM_HOTKEY = 0x0312;
+        const int HOTKEY_EXIT = 1;
+        const int HOTKEY_PAUSE = 2;
+        const uint MOD_CONTROL = 0x0002;
+        const uint MOD_SHIFT = 0x0004;
+        const uint VK_Q = 0x51;
+        const uint VK_P = 0x50;
+        const uint MONITOR_DEFAULTTONEAREST = 2;
+        const int LOGPIXELSX = 88;
+        const int LOGPIXELSY = 90;
 
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
-        static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
-        [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
-        static extern IntPtr GetWindowLongPtr32(IntPtr hWnd, int nIndex);
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")]
-        static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-        [DllImport("user32.dll", EntryPoint = "SetWindowLong")]
-        static extern IntPtr SetWindowLongPtr32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-        static IntPtr GetExStyle(IntPtr h)
+        [StructLayout(LayoutKind.Sequential)]
+        struct NativePoint
         {
-            return IntPtr.Size == 8 ? GetWindowLongPtr64(h, GWL_EXSTYLE) : GetWindowLongPtr32(h, GWL_EXSTYLE);
+            public int X;
+            public int Y;
         }
-        static void SetExStyle(IntPtr h, IntPtr v)
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct NativeRect
         {
-            if (IntPtr.Size == 8) SetWindowLongPtr64(h, GWL_EXSTYLE, v);
-            else SetWindowLongPtr32(h, GWL_EXSTYLE, v);
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct NativeMonitorInfo
+        {
+            public int cbSize;
+            public NativeRect Monitor;
+            public NativeRect Work;
+            public uint Flags;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern uint GetDpiForWindow(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern bool GetCursorPos(out NativePoint point);
+        [DllImport("user32.dll")]
+        static extern bool ScreenToClient(IntPtr hWnd, ref NativePoint point);
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool GetMonitorInfo(IntPtr hMonitor, ref NativeMonitorInfo info);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")]
+        static extern int GetDeviceCaps(IntPtr hDC, int index);
+
+        static uint GetExStyle(IntPtr h)
+        {
+            if (IntPtr.Size == 8) return unchecked((uint)GetWindowLongPtr64(h, GWL_EXSTYLE).ToInt64());
+            return unchecked((uint)GetWindowLong32(h, GWL_EXSTYLE));
+        }
+
+        static bool SetExStyle(IntPtr h, uint value)
+        {
+            if (IntPtr.Size == 8) SetWindowLongPtr64(h, GWL_EXSTYLE, new IntPtr((long)value));
+            else SetWindowLong32(h, GWL_EXSTYLE, unchecked((int)value));
+            // Проверяем фактическое состояние: ноль в результате может быть и успешным ответом.
+            return (GetExStyle(h) & value) == value;
+        }
+
+        void GetDpiScale(out double scaleX, out double scaleY)
+        {
+            scaleX = 1.0;
+            scaleY = 1.0;
+            if (!dpiApiChecked)
+            {
+                dpiApiChecked = true;
+                try { dpiApiAvailable = hwnd != IntPtr.Zero && GetDpiForWindow(hwnd) >= 48; }
+                catch { dpiApiAvailable = false; }
+            }
+            if (dpiApiAvailable && hwnd != IntPtr.Zero)
+            {
+                try
+                {
+                    uint dpi = GetDpiForWindow(hwnd);
+                    if (dpi >= 48 && dpi <= 480)
+                    {
+                        scaleX = dpi / 96.0;
+                        scaleY = scaleX;
+                        return;
+                    }
+                    dpiApiAvailable = false;
+                }
+                catch { dpiApiAvailable = false; }
+            }
+            try
+            {
+                if (hwndSource != null && hwndSource.CompositionTarget != null)
+                {
+                    Matrix m = hwndSource.CompositionTarget.TransformToDevice;
+                    if (m.M11 > 0 && m.M22 > 0 && (m.M11 != 1.0 || m.M22 != 1.0))
+                    {
+                        scaleX = m.M11;
+                        scaleY = m.M22;
+                        return;
+                    }
+                }
+            }
+            catch { }
+            IntPtr dc = IntPtr.Zero;
+            try
+            {
+                dc = GetDC(hwnd);
+                if (dc != IntPtr.Zero)
+                {
+                    int dx = GetDeviceCaps(dc, LOGPIXELSX);
+                    int dy = GetDeviceCaps(dc, LOGPIXELSY);
+                    if (dx >= 48 && dx <= 480 && dy >= 48 && dy <= 480)
+                    {
+                        scaleX = dx / 96.0;
+                        scaleY = dy / 96.0;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (dc != IntPtr.Zero)
+                {
+                    try { ReleaseDC(hwnd, dc); } catch { }
+                }
+            }
+        }
+
+        bool TryGetMonitorWorkArea(out Rect area)
+        {
+            area = SystemParameters.WorkArea;
+            try
+            {
+                if (hwnd == IntPtr.Zero || double.IsNaN(Left) || double.IsNaN(Top)) return false;
+                IntPtr monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (monitor == IntPtr.Zero) return false;
+                NativeMonitorInfo info = new NativeMonitorInfo();
+                info.cbSize = Marshal.SizeOf(typeof(NativeMonitorInfo));
+                if (!GetMonitorInfo(monitor, ref info)) return false;
+
+                NativePoint topLeft = new NativePoint();
+                topLeft.X = info.Work.Left;
+                topLeft.Y = info.Work.Top;
+                NativePoint bottomRight = new NativePoint();
+                bottomRight.X = info.Work.Right;
+                bottomRight.Y = info.Work.Bottom;
+                if (!ScreenToClient(hwnd, ref topLeft) || !ScreenToClient(hwnd, ref bottomRight)) return false;
+
+                double scaleX, scaleY;
+                GetDpiScale(out scaleX, out scaleY);
+                if (scaleX <= 0 || scaleY <= 0) return false;
+                double left = Left + topLeft.X / scaleX;
+                double right = Left + bottomRight.X / scaleX;
+                double top = Top + topLeft.Y / scaleY;
+                double bottom = Top + bottomRight.Y / scaleY;
+                if (right <= left || bottom <= top) return false;
+                area = new Rect(left, top, right - left, bottom - top);
+                currentMonitor = monitor;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // ---------- ctor ----------
         public PetWindow()
         {
-            Rect wa = SystemParameters.WorkArea;
-            floorY = wa.Bottom - 3;
-            leftBound = wa.Left + 92;
-            rightBound = wa.Right - 92;
-            x = wa.Left + 320;
-            vx = pace;
-
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
@@ -158,38 +350,140 @@ namespace AmongUsPet
             ResizeMode = ResizeMode.NoResize;
             Width = WinW;
             Height = WinH;
-            Left = x - OriginX;
-            Top = floorY - OriginY;
             Title = "Амонгасик";
             Loaded += OnLoaded;
             Closed += OnClosed;
+            GameConstructor();
         }
 
         void OnLoaded(object sender, RoutedEventArgs e)
         {
-            InitTray();
-            sw.Start();
-            lastT = sw.Elapsed.TotalSeconds;
-            CompositionTarget.Rendering += OnRendering;
+            GameLoaded(sender, e);
+        }
+
+        void ReleaseHotkeys(IntPtr h)
+        {
+            if (h == IntPtr.Zero)
+            {
+                exitHotkeyRegistered = false;
+                pauseHotkeyRegistered = false;
+                return;
+            }
+            if (exitHotkeyRegistered)
+            {
+                try { UnregisterHotKey(h, HOTKEY_EXIT); } catch { }
+                exitHotkeyRegistered = false;
+            }
+            if (pauseHotkeyRegistered)
+            {
+                try { UnregisterHotKey(h, HOTKEY_PAUSE); } catch { }
+                pauseHotkeyRegistered = false;
+            }
         }
 
         void OnClosed(object sender, EventArgs e)
         {
-            CompositionTarget.Rendering -= OnRendering;
+            GameClosed();
+            ReleaseHotkeys(hwnd);
+            if (hwndSource != null)
+            {
+                try { hwndSource.RemoveHook(WndProc); } catch { }
+                hwndSource = null;
+            }
+            DisposeTray();
+        }
+
+        void DisposeTray()
+        {
             if (tray != null)
             {
-                try { tray.Visible = false; tray.Dispose(); } catch { }
+                try { tray.Visible = false; } catch { }
+                try
+                {
+                    if (tray.ContextMenuStrip != null) tray.ContextMenuStrip.Dispose();
+                    trayMenu = null;
+                }
+                catch { }
+                try
+                {
+                    if (trayIconOwned && tray.Icon != null) tray.Icon.Dispose();
+                }
+                catch { }
+                trayIconOwned = false;
+                try { tray.Dispose(); } catch { }
                 tray = null;
             }
+            trayIconOwned = false;
+            trayMenu = null;
+            miPause = null;
+            miTopmost = null;
+        }
+
+        IntPtr WndProc(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            return GameWndProc(h, msg, wParam, lParam, ref handled);
+        }
+
+        void TogglePause()
+        {
+            paused = !paused;
+            if (paused) jumpRequested = false;
+            if (miPause != null) miPause.Checked = paused;
+            if (tray != null) tray.Text = paused ? "Амонгасик (пауза)" : "Амонгасик";
+            InvalidateVisual();
+        }
+
+        void ToggleTopmost()
+        {
+            Topmost = !Topmost;
+            if (miTopmost != null) miTopmost.Checked = Topmost;
         }
 
         protected override void OnSourceInitialized(EventArgs e)
         {
             base.OnSourceInitialized(e);
-            IntPtr hwnd = new WindowInteropHelper(this).Handle;
-            long ex = GetExStyle(hwnd).ToInt64();
+            ReleaseHotkeys(hwnd);
+            if (hwndSource != null)
+            {
+                try { hwndSource.RemoveHook(WndProc); } catch { }
+                hwndSource = null;
+            }
+            hwnd = new WindowInteropHelper(this).Handle;
+            try
+            {
+                hwndSource = (HwndSource)PresentationSource.FromVisual(this);
+                if (hwndSource != null) hwndSource.AddHook(WndProc);
+            }
+            catch (Exception ex) { try { Debug.WriteLine("HwndSource: " + ex); } catch { } }
+
+            uint ex = GetExStyle(hwnd);
             ex |= WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-            SetExStyle(hwnd, new IntPtr(ex));
+            if (!SetExStyle(hwnd, ex))
+            {
+                try { Debug.WriteLine("SetExStyle failed: " + Marshal.GetLastWin32Error()); } catch { }
+                try
+                {
+                    MessageBox.Show("Не удалось настроить прозрачное click-through окно. Приложение будет закрыто.",
+                        "Амонгасик", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+                catch { }
+                Dispatcher.BeginInvoke(new Action(Close));
+                return;
+            }
+
+            // Fallback-выход, если трей недоступен: Ctrl+Shift+Q — выход, Ctrl+Shift+P — пауза.
+            bool exitHotkeyOk = false, pauseHotkeyOk = false;
+            try { exitHotkeyOk = RegisterHotKey(hwnd, HOTKEY_EXIT, MOD_CONTROL | MOD_SHIFT, VK_Q); }
+            catch (Exception ex) { try { Debug.WriteLine("Exit hotkey: " + ex); } catch { } }
+            try { pauseHotkeyOk = RegisterHotKey(hwnd, HOTKEY_PAUSE, MOD_CONTROL | MOD_SHIFT, VK_P); }
+            catch (Exception ex) { try { Debug.WriteLine("Pause hotkey: " + ex); } catch { } }
+            exitHotkeyRegistered = exitHotkeyOk;
+            pauseHotkeyRegistered = pauseHotkeyOk;
+            if (!exitHotkeyOk || !pauseHotkeyOk)
+            {
+                try { Debug.WriteLine("RegisterHotKey failed: " + Marshal.GetLastWin32Error()); } catch { }
+            }
+            GameSourceInitialized();
         }
 
         void InitTray()
@@ -197,27 +491,74 @@ namespace AmongUsPet
             try
             {
                 tray = new System.Windows.Forms.NotifyIcon();
+                trayIconOwned = false;
                 try
                 {
                     tray.Icon = System.Drawing.Icon.ExtractAssociatedIcon(
-                        System.Reflection.Assembly.GetExecutingAssembly().Location);
+                        Assembly.GetExecutingAssembly().Location);
+                    trayIconOwned = tray.Icon != null;
                 }
-                catch { }
-                if (tray.Icon == null) tray.Icon = System.Drawing.SystemIcons.Application;
+                catch (Exception ex) { try { Debug.WriteLine("Icon: " + ex.Message); } catch { } }
+                if (tray.Icon == null)
+                {
+                    tray.Icon = System.Drawing.SystemIcons.Application;
+                    trayIconOwned = false;
+                }
                 tray.Text = "Амонгасик";
-                var menu = new System.Windows.Forms.ContextMenuStrip();
+                trayMenu = new System.Windows.Forms.ContextMenuStrip();
                 var miJump = new System.Windows.Forms.ToolStripMenuItem("Прыгнуть!");
                 miJump.Click += delegate { jumpRequested = true; };
+                miPause = new System.Windows.Forms.ToolStripMenuItem("Пауза");
+                miPause.CheckOnClick = true;
+                miPause.Click += delegate { Dispatcher.BeginInvoke(new Action(TogglePause)); };
+                miTopmost = new System.Windows.Forms.ToolStripMenuItem("Всегда поверх");
+                miTopmost.CheckOnClick = true;
+                miTopmost.Checked = Topmost;
+                miTopmost.Click += delegate { Dispatcher.BeginInvoke(new Action(ToggleTopmost)); };
+                var miAbout = new System.Windows.Forms.ToolStripMenuItem("О программе");
+                miAbout.Click += delegate
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        MessageBox.Show(
+                            "Амонгасик — fan-made пет. Не аффилирован с InnerSloth.\n\n" +
+                            "Прыжок: клик по иконке в трее или «Прыгнуть!»\n" +
+                            "Пауза: Ctrl+Shift+P · Выход: Ctrl+Shift+Q или правый клик по трею → Выход\n" +
+                            "Режим «Всегда поверх» можно отключить в меню трея.\n\n" +
+                            "Курсор опрашивается локально, сеть не используется.",
+                            "Амонгасик", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }));
+                };
                 var miExit = new System.Windows.Forms.ToolStripMenuItem("Выход");
                 miExit.Click += delegate { Dispatcher.BeginInvoke(new Action(Close)); };
-                menu.Items.Add(miJump);
-                menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
-                menu.Items.Add(miExit);
-                tray.ContextMenuStrip = menu;
-                tray.DoubleClick += delegate { jumpRequested = true; };
+                trayMenu.Items.Add(miJump);
+                trayMenu.Items.Add(miPause);
+                trayMenu.Items.Add(miTopmost);
+                trayMenu.Items.Add(miAbout);
+                trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+                trayMenu.Items.Add(miExit);
+                tray.ContextMenuStrip = trayMenu;
+                tray.MouseClick += delegate(object sender, System.Windows.Forms.MouseEventArgs e)
+                {
+                    if (e.Button == System.Windows.Forms.MouseButtons.Left) jumpRequested = true;
+                };
                 tray.Visible = true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // Трей упал — не глотаем молча: окно click-through без fallback не закрыть.
+                try { Debug.WriteLine("InitTray failed: " + ex); } catch { }
+                DisposeTray();
+                try
+                {
+                    string exitHint = exitHotkeyRegistered ? "Ctrl+Shift+Q" : "Task Manager";
+                    string pauseHint = pauseHotkeyRegistered ? "Ctrl+Shift+P" : "недоступна";
+                    MessageBox.Show(
+                        "Не удалось создать иконку в трее.\n\nВыход: " + exitHint + "\nПауза: " + pauseHint,
+                        "Амонгасик", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                catch { }
+            }
         }
 
         // ---------- helpers ----------
@@ -225,6 +566,10 @@ namespace AmongUsPet
 
         static Geometry MakeBody(double l, double t, double r, double b, double rt, double rb)
         {
+            if (r <= l || b <= t) throw new ArgumentException("Некорректные размеры фигуры");
+            double maxRadius = Math.Min((r - l) / 2.0, (b - t) / 2.0);
+            rt = Clamp(rt, 0, maxRadius);
+            rb = Clamp(rb, 0, maxRadius);
             StreamGeometry g = new StreamGeometry();
             using (StreamGeometryContext c = g.Open())
             {
@@ -300,12 +645,13 @@ namespace AmongUsPet
             return p;
         }
 
-        static Pen MakeDynPen()
+        static Pen MakeRoundPen(int rgb, double w)
         {
-            Pen d = new Pen(new SolidColorBrush(Colors.White), 2.2);
-            d.StartLineCap = PenLineCap.Round;
-            d.EndLineCap = PenLineCap.Round;
-            return d;
+            Pen p = new Pen(new SolidColorBrush(Color.FromRgb((byte)(rgb >> 16), (byte)((rgb >> 8) & 255), (byte)(rgb & 255))), w);
+            p.StartLineCap = PenLineCap.Round;
+            p.EndLineCap = PenLineCap.Round;
+            p.Freeze();
+            return p;
         }
 
         static Brush MakeShadowBrush()
@@ -319,41 +665,45 @@ namespace AmongUsPet
         }
 
         // ---------- main loop ----------
-        void OnRendering(object sender, EventArgs e)
+        Dust GetDust()
         {
-            double now = sw.Elapsed.TotalSeconds;
-            double dt = now - lastT;
-            if (dt <= 0) return;
-            if (dt > 0.05) dt = 0.05;
-            lastT = now;
-            time = now;
-
-            Update(dt);
-
-            double nl = x - OriginX;
-            if (Math.Abs(Left - nl) > 0.001) Left = nl;
-            InvalidateVisual();
+            if (dustPool.Count > 0)
+            {
+                Dust p = dustPool[dustPool.Count - 1];
+                dustPool.RemoveAt(dustPool.Count - 1);
+                return p;
+            }
+            return new Dust();
         }
-
-        void StartJump(double v0)
+        After GetAfter()
         {
-            if (!onGround) return;
-            onGround = false;
-            vy = v0;
-            h = 0.01;
-            airT = 0;
-            airTotal = 2.0 * v0 / G;
-            flipping = rnd.NextDouble() < 0.45;
-            spinDir = facing;
-            landT = 0;
-            SpawnDust(x - facing * 8, floorY, 3, 55);
+            if (afterPool.Count > 0)
+            {
+                After a = afterPool[afterPool.Count - 1];
+                afterPool.RemoveAt(afterPool.Count - 1);
+                return a;
+            }
+            return new After();
         }
+        Streak GetStreak()
+        {
+            if (streakPool.Count > 0)
+            {
+                Streak s = streakPool[streakPool.Count - 1];
+                streakPool.RemoveAt(streakPool.Count - 1);
+                return s;
+            }
+            return new Streak();
+        }
+        void ReleaseDust(Dust p) { if (dustPool.Count < 128) dustPool.Add(p); }
+        void ReleaseAfter(After a) { if (afterPool.Count < 32) afterPool.Add(a); }
+        void ReleaseStreak(Streak s) { if (streakPool.Count < 64) streakPool.Add(s); }
 
         void SpawnDust(double wx, double wy, int count, double power)
         {
             for (int i = 0; i < count; i++)
             {
-                Dust p = new Dust();
+                Dust p = GetDust();
                 p.X = wx + (rnd.NextDouble() - 0.5) * 20;
                 p.Y = wy - rnd.NextDouble() * 4;
                 p.Vx = -facing * (30 + rnd.NextDouble() * power) + (rnd.NextDouble() - 0.5) * 30;
@@ -363,339 +713,10 @@ namespace AmongUsPet
                 p.Size = 3.0 + rnd.NextDouble() * 4.0;
                 dusts.Add(p);
             }
-            if (dusts.Count > 70) dusts.RemoveRange(0, dusts.Count - 70);
-        }
-
-        void Update(double dt)
-        {
-            // ----- cursor / fear -----
-            System.Drawing.Point cp = System.Windows.Forms.Cursor.Position;
-            double cx = cp.X, cy = cp.Y;
-            double centerY = floorY - 72 - h;
-            double ddx = cx - x, ddy = cy - centerY;
-            double dist = Math.Sqrt(ddx * ddx + ddy * ddy);
-            bool fear = dist < 210.0;
-
-            if (fear && !fearPrev)
+            while (dusts.Count > 70)
             {
-                popT = PopDur;
-                if (onGround) StartJump(660);
-            }
-            if (fear)
-            {
-                scaredT = Math.Max(scaredT, 0.8);
-            }
-            fearPrev = fear;
-
-            bool wasScared = scaredT > 0;
-            if (scaredT > 0)
-            {
-                scaredT -= dt;
-                dir = cx >= x ? -1 : 1;
-                if (x <= leftBound + 8 && dir < 0) dir = 1;
-                if (x >= rightBound - 8 && dir > 0) dir = -1;
-                restT = 0;
-                if (onGround && dist < 120 && rnd.NextDouble() < 0.4) StartJump(660);
-            }
-            else if (wasScared)
-            {
-                pace = 340 + rnd.NextDouble() * 55;
-            }
-
-            // ----- rest scheduling -----
-            if (scaredT <= 0 && restT <= 0)
-            {
-                nextRestT -= dt;
-                if (nextRestT <= 0 && onGround)
-                {
-                    restT = 0.9 + rnd.NextDouble() * 1.4;
-                    nextRestT = 8 + rnd.NextDouble() * 8;
-                }
-            }
-            if (restT > 0)
-            {
-                restT -= dt;
-                if (restT <= 0)
-                {
-                    if (rnd.NextDouble() < 0.55) dir = -dir;
-                    pace = 340 + rnd.NextDouble() * 60;
-                }
-            }
-
-            // ----- velocity -----
-            double wantedMax = scaredT > 0 ? 600.0 : pace;
-            if (scaredT > 0) wantedMax = Math.Max(wantedMax, 520 + (scaredT > 0.3 ? 80 : 0));
-            double want = restT > 0 ? 0.0 : dir * wantedMax;
-            double dv = want - vx;
-            double rate;
-            if (want == 0) rate = 3000;
-            else if (want * vx < 0) rate = 3600;
-            else if (Math.Abs(want) > Math.Abs(vx)) rate = 2000;
-            else rate = 2400;
-            double applied;
-            double step = rate * dt;
-            if (Math.Abs(dv) <= step) { applied = dv / Math.Max(dt, 1e-4); vx = want; }
-            else { applied = Math.Sign(dv) * rate; vx += applied * dt; }
-
-            double sp = Math.Abs(vx);
-
-            // ----- integrate x -----
-            x += vx * dt;
-            if (x < leftBound)
-            {
-                x = leftBound;
-                if (vx < -60)
-                {
-                    if (sp > 160) SpawnDust(x + 20, floorY, 6, 90);
-                    if (scaredT > 0) dir = 1; else dir = 1;
-                }
-            }
-            if (x > rightBound)
-            {
-                x = rightBound;
-                if (vx > 60)
-                {
-                    if (sp > 160) SpawnDust(x - 20, floorY, 6, 90);
-                    dir = -1;
-                }
-            }
-            facing = sp > 20 ? (vx > 0 ? 1 : -1) : dir;
-
-            // ----- jumps -----
-            if (jumpRequested)
-            {
-                jumpRequested = false;
-                if (onGround) { restT = 0; StartJump(640); }
-            }
-            if (onGround)
-            {
-                nextJumpT -= dt;
-                if (nextJumpT <= 0)
-                {
-                    nextJumpT = 1.1 + rnd.NextDouble() * 2.4;
-                    if (sp > 230 && restT <= 0) StartJump(615 + rnd.NextDouble() * 40);
-                }
-            }
-            else
-            {
-                vy -= G * dt;
-                h += vy * dt;
-                airT += dt;
-                if (h <= 0 && vy < 0)
-                {
-                    double impact = -vy;
-                    h = 0;
-                    vy = 0;
-                    onGround = true;
-                    landT = LandDur;
-                    flipping = false;
-                    int n = (int)Clamp(impact / 55, 4, 14);
-                    SpawnDust(x - facing * 6, floorY, n, 80 + impact * 0.06);
-                }
-            }
-
-            // ----- run cycle -----
-            if (onGround && sp > 25)
-            {
-                phase += sp * dt * 0.048;
-                int strikeIdx = (int)Math.Floor(phase / Math.PI);
-                if (strikeIdx != (int)strikeDustSide && sp > 130)
-                {
-                    strikeDustSide = strikeIdx;
-                    SpawnDust(x - facing * 28, floorY, 1, 26);
-                }
-            }
-            else if (onGround)
-            {
-                strikeDustSide = (int)Math.Floor(phase / Math.PI);
-            }
-
-            // skid dust
-            if (onGround && sp > 150 && want * vx < 0)
-            {
-                skidDustT -= dt;
-                if (skidDustT <= 0)
-                {
-                    skidDustT = 0.028;
-                    SpawnDust(x + facing * 22, floorY, 1, 70);
-                }
-            }
-
-            // ----- tilt / squash -----
-            double tiltTarget = Clamp(applied * 0.0052, -16, 16) + Clamp(vx * 0.011, -7, 7);
-            if (!onGround) tiltTarget = Clamp(tiltTarget, -8, 8);
-            tilt += (tiltTarget - tilt) * Math.Min(1, dt * 11.0);
-
-            if (landT > 0) landT = Math.Max(0, landT - dt);
-
-            double syLocal = 1, sxLocal = 1;
-            if (landT > 0)
-            {
-                double p = 1 - landT / LandDur;
-                double c = Math.Pow(1 - p, 2) * 0.21;
-                syLocal -= c;
-                sxLocal += c * 0.85;
-            }
-            else if (onGround && sp < 35)
-            {
-                double br = Math.Sin(time * 2.4) * 0.012;
-                syLocal *= 1 + br;
-                sxLocal *= 1 - br * 0.5;
-            }
-            else if (!onGround && !flipping)
-            {
-                syLocal *= 1.03;
-                sxLocal *= 0.975;
-            }
-
-            bob = (onGround && sp > 25) ? -Math.Abs(Math.Sin(phase)) * 5.0 * Math.Min(1, sp / 320.0) : 0;
-            legA = 0; legB = 0;
-            if (!onGround)
-            {
-                if (flipping) { legA = 0.55; legB = -0.55; }
-                else if (vy > 0) { legA = -0.5; legB = 0.38; }
-                else { legA = 0.42; legB = -0.42; }
-            }
-            else if (sp > 25)
-            {
-                double amp = Math.Min(1, sp / 300.0) * 0.80;
-                double s = Math.Sin(phase);
-                legA = s * amp;
-                legB = -s * amp;
-            }
-            spinNow = (!onGround && flipping) ? spinDir * 360.0 * Math.Min(1, airT / airTotal) : 0;
-            rotNow = tilt + spinNow;
-            sx = sxLocal;
-            sy = syLocal;
-
-            // ----- effects -----
-            if (popT > 0) popT = Math.Max(0, popT - dt);
-
-            for (int i = dusts.Count - 1; i >= 0; i--)
-            {
-                Dust p = dusts[i];
-                p.X += p.Vx * dt;
-                p.Y += p.Vy * dt;
-                p.Vy += 130 * dt;
-                p.Vx *= (1 - 1.8 * dt);
-                p.Life -= dt;
-                if (p.Life <= 0) dusts.RemoveAt(i);
-            }
-
-            if (sp > 330)
-            {
-                afterT -= dt;
-                if (afterT <= 0)
-                {
-                    afterT = 0.042;
-                    After a = new After();
-                    a.X = x; a.H = h; a.Phase = phase; a.Facing = facing; a.Rot = rotNow;
-                    a.Life = 0.24; a.Age = 0; a.OnGround = onGround;
-                    a.LegA = legA; a.LegB = legB;
-                    afters.Add(a);
-                    if (afters.Count > 8) afters.RemoveAt(0);
-                }
-            }
-            for (int i = afters.Count - 1; i >= 0; i--)
-            {
-                afters[i].Age += dt;
-                if (afters[i].Age >= afters[i].Life) afters.RemoveAt(i);
-            }
-
-            if (scaredT > 0 && sp > 430)
-            {
-                int guard = 0;
-                while (rnd.NextDouble() < dt * 60 && guard < 3)
-                {
-                    guard++;
-                    Streak s = new Streak();
-                    s.X = x - facing * (65 + rnd.NextDouble() * 110);
-                    s.Y = floorY - (18 + rnd.NextDouble() * 112);
-                    s.Life = 0.16 + rnd.NextDouble() * 0.16;
-                    s.Age = 0;
-                    s.Len = 22 + rnd.NextDouble() * 52;
-                    streaks.Add(s);
-                }
-            }
-            for (int i = streaks.Count - 1; i >= 0; i--)
-            {
-                streaks[i].Age += dt;
-                if (streaks[i].Age >= streaks[i].Life) streaks.RemoveAt(i);
-            }
-        }
-
-        // ---------- rendering ----------
-        protected override void OnRender(DrawingContext dc)
-        {
-            // shadow on the ground
-            double shrink = Clamp(1 - h / 230.0, 0.42, 1.0);
-            double shA = Clamp(1 - h / 260.0, 0.2, 1.0);
-            dc.PushTransform(new TranslateTransform(OriginX, OriginY));
-            dc.PushOpacity(shA);
-            dc.DrawEllipse(ShadowBrush, null, new Point(0, 3), 52 * shrink, 10 * shrink);
-            dc.Pop();
-            dc.Pop();
-
-            // speed streaks
-            for (int i = 0; i < streaks.Count; i++)
-            {
-                Streak s = streaks[i];
-                double a = 1 - s.Age / s.Life;
-                ((SolidColorBrush)dynPen.Brush).Color = Color.FromArgb((byte)(a * 150), 255, 255, 255);
-                double ly = OriginY + (s.Y - floorY);
-                double lx = OriginX + (s.X - x);
-                dc.DrawLine(dynPen, new Point(lx, ly), new Point(lx + s.Len, ly));
-            }
-
-            // afterimages
-            for (int i = 0; i < afters.Count; i++)
-            {
-                After a = afters[i];
-                double al = (1 - a.Age / a.Life) * 0.18;
-                if (al <= 0.004) continue;
-                dc.PushOpacity(al);
-                DrawGhost(dc, a);
-                dc.Pop();
-            }
-
-            // dust
-            dc.PushTransform(new TranslateTransform(OriginX, OriginY));
-            for (int i = 0; i < dusts.Count; i++)
-            {
-                Dust p = dusts[i];
-                double k = p.Life / p.MaxLife;
-                double grow = 1.0 + (1 - k) * 1.4;
-                byte alpha = (byte)(Clamp(k, 0, 1) * 190);
-                dynBrush.Color = Color.FromArgb(alpha, 236, 229, 220);
-                dc.DrawEllipse(dynBrush, null, new Point(p.X - x, p.Y - floorY), p.Size * grow, p.Size * grow * 0.78);
-            }
-            dc.Pop();
-
-            // character
-            double visorShift = Math.Abs(vx) > 30 ? Math.Sin(phase) * 3.0 : Math.Sin(time * 1.6) * 7.0;
-            dc.PushTransform(new TranslateTransform(OriginX, OriginY - h + bob));
-            dc.PushTransform(new RotateTransform(rotNow, 0, -66 * sy));
-            dc.PushTransform(new ScaleTransform(facing * sx, sy));
-            DrawCrewmate(dc, legA, legB, visorShift);
-            dc.Pop(); dc.Pop(); dc.Pop();
-
-            // "!" bubble
-            if (popT > 0)
-            {
-                double p = 1 - popT / PopDur;
-                double sc;
-                if (p < 0.16) sc = (p / 0.16) * 1.22;
-                else sc = 1.22 - 0.22 * Math.Min(1, (p - 0.16) / 0.18);
-                double al = popT < 0.16 ? popT / 0.16 : 1.0;
-                dc.PushOpacity(al);
-                dc.PushTransform(new TranslateTransform(OriginX + facing * 12, OriginY - h + bob - 176 - (1 - Math.Min(1, p * 6)) * 8));
-                dc.PushTransform(new ScaleTransform(sc, sc));
-                dc.DrawGeometry(BubbleWhite, BubblePen, TailGeo);
-                dc.DrawRoundedRectangle(BubbleWhite, BubblePen, new Rect(-17, -25, 34, 38), 14, 14);
-                dc.DrawRectangle(BubbleWhite, null, new Rect(-6.5, 8.5, 13, 5.5));
-                dc.DrawRoundedRectangle(BubbleDark, null, new Rect(-3.2, -18, 6.4, 15.5), 3.2, 3.2);
-                dc.DrawEllipse(BubbleDark, null, new Point(0, 3.6), 3.3, 3.3);
-                dc.Pop(); dc.Pop(); dc.Pop();
+                ReleaseDust(dusts[0]);
+                dusts.RemoveAt(0);
             }
         }
 
@@ -736,28 +757,5 @@ namespace AmongUsPet
             dc.Pop();
         }
 
-        void DrawGhost(DrawingContext dc, After a)
-        {
-            double dx = a.X - x;
-            dc.PushTransform(new TranslateTransform(OriginX + dx, OriginY - a.H));
-            dc.PushTransform(new RotateTransform(a.Rot, 0, -66));
-            dc.PushTransform(new ScaleTransform(a.Facing, 1));
-
-            // legs
-            dc.PushTransform(new RotateTransform(a.LegA * 57.29578, -17, -31));
-            dc.PushTransform(new TranslateTransform(-17, 0));
-            dc.DrawGeometry(GhostBody, null, LegGeo);
-            dc.Pop(); dc.Pop();
-            dc.PushTransform(new RotateTransform(a.LegB * 57.29578, 13, -31));
-            dc.PushTransform(new TranslateTransform(13, 0));
-            dc.DrawGeometry(GhostBody, null, LegGeo);
-            dc.Pop(); dc.Pop();
-
-            dc.DrawGeometry(GhostBody, null, BackpackGeo);
-            dc.DrawGeometry(GhostBody, null, BodyGeo);
-            dc.DrawGeometry(GhostVisor, null, VisorGeo);
-
-            dc.Pop(); dc.Pop(); dc.Pop();
-        }
     }
 }
